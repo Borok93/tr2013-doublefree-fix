@@ -7,7 +7,7 @@ Same byte patches, same target build, no Python installation and no command line
 | --- | --- |
 | `TR2013_Stability_Fixes.bat` | double-free freeze fix + crash-on-quit fix |
 | `TR2013_Load_Patch.bat` | experimental load-speed / timer patch |
-| `TR2013_Patch_All.bat` | stability fixes; load patch only if you confirm it |
+| `TR2013_Patch_All.bat` | stability fixes + experimental load-speed / timer patch (opt-in) |
 
 All three launchers call the shared `TR2013_Patch.ps1` and pass a fixed patch-set
 name. Keep the four files together.
