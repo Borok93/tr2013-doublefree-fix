@@ -97,13 +97,13 @@ function Sha256([byte[]]$d) {
   $sha = [System.Security.Cryptography.SHA256]::Create()
   try { return ([BitConverter]::ToString($sha.ComputeHash($d))).Replace('-','').ToUpper() } finally { $sha.Dispose() }
 }
-function Normalize-Hash([byte[]]$d) {
+function Get-StockImage([byte[]]$d) {
   $copy = [byte[]]$d.Clone()
   foreach ($s in ($FixSites + $LoadSites)) {
     $n = [int]($s.Orig.Length/2)
     for ($i=0; $i -lt $n; $i++) { $copy[$s.Off+$i] = [Convert]::ToByte($s.Orig.Substring($i*2,2),16) }
   }
-  return (Sha256 $copy)
+  return ,$copy
 }
 function Write-Units([byte[]]$d, $units, [bool]$toNew) {
   foreach ($u in $units) {
@@ -187,12 +187,12 @@ Write-Host '  Stability fixes:'
 foreach ($u in $FixUnits) { $st = UnitState $data $u; Write-Host ("    {0,-12}: {1}" -f $u.Name, $st); if ($st -eq 'mixed' -or $st -eq 'foreign') { $bad = $true } }
 Write-Host '  Load patch:'
 foreach ($u in $LoadUnits) { $st = UnitState $data $u; if ($st -eq 'mixed' -or $st -eq 'foreign') { Write-Host ("    {0,-14}: {1}" -f $u.Name, $st) -ForegroundColor Red; $bad = $true } }
-$loadPatched = ($LoadUnits | Where-Object { (UnitState $data $_) -eq 'patched' }).Count
+$loadPatched = @($LoadUnits | Where-Object { (UnitState $data $_) -eq 'patched' }).Count
 $loadTotal = $LoadUnits.Count
 if ($loadPatched -eq $loadTotal) { Write-Host '    all sites     : patched' } elseif ($loadPatched -eq 0) { Write-Host '    all sites     : original' } else { Write-Host ("    {0}/{1} sites patched" -f $loadPatched, $loadTotal) }
 if ($bad) { Write-Host ''; Write-Host 'Inconsistent or foreign patch state. Refusing to touch the exe.' -ForegroundColor Red; exit 1 }
-$norm = Normalize-Hash $data
-if ($norm -ne $StockSha256) { Write-Host ''; Write-Host 'This exe is not the supported stock build (SHA-256 mismatch after normalization).' -ForegroundColor Red; Write-Host 'Refusing to patch. Nothing was changed.' -ForegroundColor Red; exit 1 }
+$stock = Get-StockImage $data
+if ((Sha256 $stock) -ne $StockSha256) { Write-Host ''; Write-Host 'This exe is not the supported stock build (SHA-256 mismatch after normalization).' -ForegroundColor Red; Write-Host 'Refusing to patch. Nothing was changed.' -ForegroundColor Red; exit 1 }
 Write-Host '  Build check   : OK (supported stock build)' -ForegroundColor Green
 if ($op -eq 'status') { exit 0 }
 
@@ -222,45 +222,145 @@ if ($interactive) {
   if ($c -ne 'y' -and $c -ne 'Y') { Write-Host 'Cancelled. Nothing was changed.'; exit 0 }
 }
 
-$mutexName = 'Local\TR2013Patch_' + (Sha256 ([Text.Encoding]::UTF8.GetBytes($exe.ToLower()))).Substring(0,16)
-$mutex = New-Object System.Threading.Mutex($false, $mutexName)
-$held = $false
-try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
-if (-not $held) { Write-Host 'Another patcher is already working on this exe. Try again later.' -ForegroundColor Red; exit 1 }
 
-$dir = [IO.Path]::GetDirectoryName($exe)
-$stage = Join-Path $dir 'TombRaider.exe.new'
-$recovery = Join-Path $dir 'TombRaider.exe.recovery'
-$orig = Join-Path $dir 'TombRaider.exe.orig'
-try {
-  $expected = Sha256 $out
-  [IO.File]::WriteAllBytes($stage, $out)
-  if ((Sha256 ([IO.File]::ReadAllBytes($stage))) -ne $expected) { throw 'Staged file failed verification.' }
-  if ($toNew -and -not (Test-Path -LiteralPath $orig)) {
-    Copy-Item -LiteralPath $exe -Destination $orig -Force
-    if ((Sha256 ([IO.File]::ReadAllBytes($orig))) -ne (Sha256 $data)) { throw 'Pristine backup failed verification.' }
+function Write-VerifiedNewFile([string]$name, [byte[]]$bytes, [string]$expectedHash) {
+  # CreateNew never overwrites files left by another run.
+  $stream = [IO.File]::Open($name, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try {
+    try {
+      $stream.Write($bytes, 0, $bytes.Length)
+      $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    if ((Sha256 ([IO.File]::ReadAllBytes($name))) -ne $expectedHash) {
+      throw "File failed verification: $name"
+    }
+  } catch {
+    try { [IO.File]::Delete($name) } catch {}
+    throw
   }
-  Copy-Item -LiteralPath $exe -Destination $recovery -Force
-  if ((Sha256 ([IO.File]::ReadAllBytes($recovery))) -ne (Sha256 $data)) { throw 'Recovery copy failed verification.' }
-  Move-Item -LiteralPath $stage -Destination $exe -Force
-  if ((Sha256 ([IO.File]::ReadAllBytes($exe))) -ne $expected) { throw 'Final exe failed verification.' }
-  Remove-Item -LiteralPath $recovery -Force -ErrorAction SilentlyContinue
-  Write-Host ''
+}
+
+function Remove-WorkFile([string]$name) {
+  if ($name) {
+    try { [IO.File]::Delete($name) }
+    catch { Write-Warning "Could not remove work file: $name" }
+  }
+}
+
+$lock = $null
+$stage = $null
+$origStage = $null
+$restoreStage = $null
+$recovery = $null
+$swapBackup = $null
+$replaceAttempted = $false
+$beforeHash = Sha256 $data
+$expected = Sha256 $out
+$id = [guid]::NewGuid().ToString('N')
+$orig = $exe + '.orig'
+try {
+  # Keep the empty lock file after closing the handle. Removing the pathname
+  # would allow a second lock file to be created while another handle is open.
+  try {
+    $lock = [IO.File]::Open(($exe + '.tr2013.lock'), [IO.FileMode]::OpenOrCreate,
+                            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  } catch {
+    throw "Cannot lock the target. Close other patchers and check folder permissions. $($_.Exception.Message)"
+  }
+  # The EXE may have changed while the confirmation prompt was open.
+  if ((Sha256 ([IO.File]::ReadAllBytes($exe))) -ne $beforeHash) {
+    throw 'The exe changed after selection. Nothing was written; run the patcher again.'
+  }
+
+  if ($toNew) {
+    if ([IO.File]::Exists($orig)) {
+      if ((Sha256 ([IO.File]::ReadAllBytes($orig))) -ne $StockSha256) {
+        throw "Existing backup is not the supported stock exe: $orig. Preserve it under a different name before retrying."
+      }
+    } else {
+      $candidate = $exe + ".tr2013-$id.stock"
+      Write-VerifiedNewFile $candidate $stock $StockSha256
+      $origStage = $candidate
+      [IO.File]::Move($origStage, $orig)
+      $origStage = $null
+    }
+  }
+
+  $candidate = $exe + ".tr2013-$id.new"
+  Write-VerifiedNewFile $candidate $out $expected
+  $stage = $candidate
+  $candidate = $exe + ".tr2013-$id.recovery"
+  Write-VerifiedNewFile $candidate $data $beforeHash
+  $recovery = $candidate
+
+  if (Get-Process -Name 'TombRaider' -ErrorAction SilentlyContinue) {
+    throw 'The game started before replacement. The exe was not changed.'
+  }
+  if ((Sha256 ([IO.File]::ReadAllBytes($exe))) -ne $beforeHash) {
+    throw 'The exe changed during preparation. No replacement was attempted.'
+  }
+
+  # The verified snapshot remains separate from File.Replace's backup of the
+  # actual destination. A failed replace must not consume our only recovery copy.
+  $swapBackup = $exe + ".tr2013-$id.previous"
+  if ([IO.File]::Exists($swapBackup)) {
+    throw 'The replacement backup name already exists. No replacement was attempted.'
+  }
+  $replaceAttempted = $true
+  [IO.File]::Replace($stage, $exe, $swapBackup)
+  $stage = $null
+  if ((Sha256 ([IO.File]::ReadAllBytes($swapBackup))) -ne $beforeHash -or
+      (Sha256 ([IO.File]::ReadAllBytes($exe))) -ne $expected) {
+    throw 'Replacement failed verification.'
+  }
+  Remove-WorkFile $swapBackup
+  Remove-WorkFile $recovery
   Write-Host 'Done. Verified.' -ForegroundColor Green
   if ($toNew) {
-    Write-Host "Pristine backup: $orig"
+    Write-Host "Verified stock backup: $orig"
     Write-Host 'To undo: run the matching launcher with revert, or verify game files in Steam.'
   } else {
     Write-Host 'Reverted: only the selected patch set was removed.'
   }
   exit 0
 } catch {
-  Write-Host ''
   Write-Host ("FAILED: {0}" -f $_.Exception.Message) -ForegroundColor Red
-  if (Test-Path -LiteralPath $recovery) { Write-Host "Recovery copy kept at: $recovery" -ForegroundColor Yellow; Write-Host 'Restore it manually if the exe was affected.' }
-  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+  if ($recovery) {
+    $verified = $false
+    try { $verified = (Sha256 ([IO.File]::ReadAllBytes($recovery))) -eq $beforeHash } catch {}
+    if (-not $verified) {
+      Write-Warning 'The recovery snapshot could not be verified. Do not restore it.'
+    } else {
+      if ($replaceAttempted -and -not [IO.File]::Exists($exe)) {
+        # Restore only to a missing path. Move is no-clobber, so a file
+        # created by another process in the meantime is never overwritten.
+        try {
+          $candidate = $exe + ".tr2013-$id.restore"
+          Write-VerifiedNewFile $candidate ([IO.File]::ReadAllBytes($recovery)) $beforeHash
+          $restoreStage = $candidate
+          [IO.File]::Move($restoreStage, $exe)
+          $restoreStage = $null
+          if ((Sha256 ([IO.File]::ReadAllBytes($exe))) -ne $beforeHash) {
+            throw 'Restored file failed verification.'
+          }
+          Write-Host 'Restored the previous exe and verified it.' -ForegroundColor Yellow
+        } catch {
+          Write-Warning "Automatic restore did not complete: $($_.Exception.Message)"
+        }
+      }
+      Write-Warning "Verified copy of the pre-operation exe: $recovery"
+      if ($replaceAttempted) {
+        Write-Warning 'If the exe still needs repair, inspect it first or verify game files in Steam. The verified snapshot was retained.'
+      }
+    }
+  }
+  if ($replaceAttempted -and $swapBackup -and [IO.File]::Exists($swapBackup)) {
+    Write-Warning "Additional pre-replacement file retained (not necessarily verified): $swapBackup"
+  }
   exit 1
 } finally {
-  if ($held) { $mutex.ReleaseMutex() }
-  $mutex.Dispose()
+  Remove-WorkFile $restoreStage
+  Remove-WorkFile $origStage
+  Remove-WorkFile $stage
+  if ($lock) { $lock.Dispose() }
 }

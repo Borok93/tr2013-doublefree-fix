@@ -36,16 +36,27 @@ patch set, not the whole file.
   combinations of the published patches are accepted; anything else is refused.
 - Linked sites (site + code cave, timer entry + caves) are validated as a unit;
   an inconsistent group is refused.
-- The replacement is written to a staging file beside the exe and hash-verified
-  before the original is touched. A verified recovery copy is kept during the
-  swap; on any failure the tool exits nonzero and reports the recovery copy.
-- A named mutex serializes the three launchers for the same target.
-- No automatic elevation: if the file cannot be written, run the launcher as
-  administrator yourself.
+- For writes, all three launchers share an exclusive lock in the game
+  directory. The exe is checked again under the lock before any staging or
+  backup. The empty `TombRaider.exe.tr2013.lock` may remain; do not delete it
+  while a patcher is running.
+- Each replacement uses a unique staging file and a verified recovery copy
+  beside the exe. The staged file is checked before replacement, and the new exe
+  and the copy created by the replacement are both checked afterward. There is no
+  fallback to direct overwrite.
+- On failure, the patcher returns a nonzero code and retains the recovery copy
+  for that attempt if one was made. Only a copy whose hash checks out is
+  recommended for recovery. Automatic recovery only fills a missing exe;
+  it does not overwrite a file of uncertain origin.
+- No automatic elevation. A write requires permission to modify the game
+  directory.
 
 ## Notes
 
-- A pristine backup is written to `TombRaider.exe.orig` before the first change.
+- Before an apply that writes, `TombRaider.exe.orig` is created from the
+  normalized stock image and checked against the stock SHA-256. An existing
+  unverified or non-stock `.orig` is not overwritten. Preserve it under a
+  different name before retrying.
 - Only the Steam GOTY / Survival Edition 32-bit build `v1.1 build 0.0_32` is accepted.
 - Steam "Verify integrity of game files" restores the original exe; run the
   patcher again afterwards.
